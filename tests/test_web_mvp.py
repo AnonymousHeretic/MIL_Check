@@ -423,3 +423,41 @@ class ReviewFindingsTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SearchPageTest(unittest.TestCase):
+    """유사계약·법령 검색 화면: 판정과 무관한 조회."""
+
+    def get(self, path):
+        resp = web.handle("GET", path)
+        return resp.status, resp.body.decode("utf-8")
+
+    def test_empty_search_shows_form(self):
+        status, body = self.get("/search")
+        self.assertEqual(status, 200)
+        self.assertIn('name="q"', body)
+        self.assertNotIn("유사계약 상위", body)
+
+    def test_item_search_lists_contracts_and_cited_article(self):
+        status, body = self.get("/search?q=%EB%83%89%EB%82%9C%EB%B0%A9%EA%B8%B0")  # 냉난방기
+        self.assertEqual(status, 200)
+        self.assertIn("유사계약 상위 10건", body)
+        self.assertIn("가격대 중앙값", body)
+        self.assertIn("시행령 제26조제1항제5호가목", body)
+        self.assertIn("https://www.law.go.kr/", body)
+
+    def test_keyword_search_finds_law(self):
+        _, body = self.get("/search?q=%ED%98%B8%ED%99%98%EC%84%B1")  # 호환성
+        self.assertIn("제26조제1항제2호", body)
+
+    def test_query_is_escaped(self):
+        _, body = self.get("/search?q=%3Cscript%3Ealert(1)%3C%2Fscript%3E")
+        self.assertNotIn("<script>alert", body)
+
+    def test_article_label(self):
+        self.assertEqual(web.article_label("령26-1-5가(2)"), "시행령 제26조제1항제5호가목(2)")
+        self.assertEqual(web.article_label("령27-3기"), "령27-3기")
+
+    def test_header_links_search(self):
+        _, body = self.get("/")
+        self.assertIn('href="/search"', body)

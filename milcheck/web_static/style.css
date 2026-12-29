@@ -186,3 +186,17 @@ table.sign td { height: 60px; }
   #print-root .a4foot { flex-direction: row; align-items: flex-end; }
   #print-root table.sign { width: 300px; }
 }
+
+/* 유사계약 · 법령 검색 */
+.searchform .inputrow input { flex: 1; font-size: 17px; padding: 12px 14px; }
+.examples { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0 0; }
+.examples a.chip { text-decoration: none; }
+.stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin: 10px 0; }
+.stats > div { border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; }
+.stats b { display: block; font-size: 17px; margin-top: 2px; }
+.grid td.num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+ul.laws { list-style: none; padding: 0; margin: 0; }
+.lawdoc { border-top: 1px solid var(--line); padding: 14px 0; }
+.lawdoc:first-child { border-top: 0; padding-top: 4px; }
+.lawdoc p { margin: 6px 0 8px; line-height: 1.6; }
+@media (max-width: 720px) { .stats { grid-template-columns: 1fr; } }

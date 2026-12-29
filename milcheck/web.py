@@ -25,6 +25,7 @@ import hmac
 import html
 import io
 import json
+import math
 import os
 import re
 import secrets
@@ -36,7 +37,8 @@ from email import policy
 from email.parser import BytesParser
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs
+from collections import Counter
+from urllib.parse import parse_qs, quote
 
 from .agent import DECISION_KO
 from .document_input import DocumentInputError, from_pdf, from_text
@@ -461,7 +463,7 @@ def page(title: str, body: str, *, step: int, foot: str = "") -> str:
 <header class="top"><div class="wrap topin">
 <a class="brand" href="/">MIL-Check <small>수의계약 사전검토 · 시제품</small></a>
 <nav class="tabs" aria-label="진행 단계">{tabs}</nav>
-<div class="topright"><a class="btn ghost" href="/runs">실행 기록</a><a class="btn ghost" href="/">처음부터</a></div>
+<div class="topright"><a class="btn ghost" href="/search">유사계약·법령 검색</a><a class="btn ghost" href="/runs">실행 기록</a><a class="btn ghost" href="/">처음부터</a></div>
 </div></header>
 <main class="wrap">{body}</main>
 <footer class="wrap meta">{foot}</footer>
@@ -989,6 +991,9 @@ def result_page(report: dict[str, Any], docs: list[DocInfo], review_type: str, m
                       f'<small>{e((s.get("excerpt") or "")[:160])}</small></li>' for s in r.get("retrieved_sources", [])[:3])
     created = time.strftime("%Y-%m-%d %H:%M", time.gmtime()) + " UTC"
     needs = r["decision"] == "NEEDS_EVIDENCE"
+    item = str(r.get("item_name") or "").strip()
+    search_link = (f'<p><a class="btn outline" href="/search?q={quote(item[:SEARCH_MAX_CHARS])}">유사계약·법령 자세히 보기</a></p>'
+                   if item else "")
     report_doc = a4_document(report, docs, review_type, result, "report", created)
     supp_doc = a4_document(report, docs, review_type, result, "supplement", created) if needs else ""
     block = ('' if ok else '<p class="err small">근거 원문 또는 적용 법령 버전을 확인하지 못해 확정본 발행이 차단됩니다. 초안만 생성할 수 있습니다.</p>')
@@ -1003,7 +1008,7 @@ def result_page(report: dict[str, Any], docs: list[DocInfo], review_type: str, m
 <div class="grid2">
 <section class="card"><div class="cardhead"><h2>AI 검토 의견 (초안)</h2><span class="muted small">인용 검증을 통과한 문장만 표시</span></div>
 <p class="muted">{e(r.get("llm_summary") or ("시연 미러는 외부 LLM을 사용하지 않아 검토 의견을 생성하지 않습니다." if is_deploy() else "로컬 LLM 요약이 설정되지 않아 생성하지 않았습니다."))}</p></section>
-<section class="card"><div class="cardhead"><h2>AI 참고 신호</h2>{chip("판정에 반영되지 않음")}</div><ul>{signals}</ul></section>
+<section class="card"><div class="cardhead"><h2>AI 참고 신호</h2>{chip("판정에 반영되지 않음")}</div><ul>{signals}</ul>{search_link}</section>
 </div>
 <section class="card" id="docgen"><h2>문서 생성 <small>(선택)</small></h2>
 <div class="btnrow"><button type="button" class="btn primary" data-show="report">사전검토 결과서 생성</button>
@@ -1020,6 +1025,181 @@ def result_page(report: dict[str, Any], docs: list[DocInfo], review_type: str, m
             f' · 모드: {"수동 입력" if mode == "manual" else "AI 추출 + 담당자 확인"}')
     return page(f"판정 {report['report_no']}", body, step=2, foot=foot)
 
+
+
+# --------------------------------------------------------------------------
+# 유사계약·법령 검색 (판정과 무관한 조회 화면)
+# --------------------------------------------------------------------------
+SEARCH_MAX_CHARS = 80
+SEARCH_EXAMPLES = ("냉난방기", "타이어", "감시카메라", "전투식량", "호환성 단독공급", "분할 수의계약")
+CONTRACT_LIMIT = 10
+LAW_LIMIT = 5
+STATS_MIN_SIMILARITY = 0.45
+
+
+def _blank(v: Any) -> bool:
+    return v is None or (isinstance(v, float) and math.isnan(v)) or str(v).strip() in {"", "nan", "NaN"}
+
+
+def _safe_url(url: Any) -> str:
+    url = str(url or "")
+    return url if url.startswith("https://") else ""
+
+
+def contract_results(query: str) -> dict[str, Any]:
+    idx = get_agent().contract_index
+    if idx is None:
+        return {"available": False, "hits": [], "band": {}, "methods": [], "pool": 0}
+    hits = idx.search(query, top_k=CONTRACT_LIMIT)
+    pool = [h for h in idx.search(query, top_k=60) if h["score"] >= STATS_MIN_SIMILARITY]
+    methods = Counter(h["method"] for h in pool if not _blank(h["method"])).most_common()
+    articles = Counter(str(h["article"]) for h in pool if not _blank(h.get("article"))).most_common(4)
+    band = idx.price_band(query)
+    return {"available": True, "hits": hits, "band": band, "methods": methods, "pool": len(pool),
+            "articles": articles, "meta": idx.meta}
+
+
+LAW_MIN_NGRAM = 0.10
+_ARTICLE_CODE = re.compile(r"^령(\d+)-(\d+)(?:-(\d+)([가나다라마바사아자차카타파하])?)?(\(\d+\))?$")
+
+
+def law_results(query: str) -> list[dict[str, Any]]:
+    """키워드 검색. 어휘가 전혀 겹치지 않는 약한 결과(BM25 0, n-gram 낮음)는 버린다."""
+    out = []
+    for h in get_agent().retriever.search(query, top_k=LAW_LIMIT):
+        bm25, ngram = (h.components + (0.0, 0.0))[:2]
+        if bm25 > 0 or ngram >= LAW_MIN_NGRAM:
+            out.append(h.document)
+    return out
+
+
+def article_label(code: str) -> str:
+    """공개 데이터의 수의계약 근거 코드(령26-1-5가(2))를 조문 표기로 바꾼다."""
+    m = _ARTICLE_CODE.match(code or "")
+    if not m:
+        return code
+    jo, hang, ho, mok, sub = m.groups()
+    text = f"시행령 제{jo}조제{hang}항" + (f"제{ho}호" if ho else "") + (f"{mok}목" if mok else "")
+    return text + (sub or "")
+
+
+def article_doc(code: str) -> dict[str, Any] | None:
+    """근거 코드에 맞는 법령 요약 문서를 찾는다(목 단위 → 호 단위 순)."""
+    m = _ARTICLE_CODE.match(code or "")
+    if not m:
+        return None
+    jo, hang, ho, mok, _ = m.groups()
+    keys = []
+    if ho and mok:
+        keys.append(f"제{jo}조제{hang}항제{ho}호{mok}목")
+    if ho:
+        keys.append(f"제{jo}조제{hang}항제{ho}호")
+    keys.append(f"제{jo}조")
+    docs = get_agent().retriever.documents
+    for key in keys:
+        for d in docs:
+            title = str(d.get("title") or "").replace(" ", "")
+            if "시행령" in title and key in title and (key != f"제{jo}조" or f"{key}제" not in title):
+                return d
+    return None
+
+
+def _contract_table(hits: list[dict[str, Any]]) -> str:
+    rows = []
+    for h in hits:
+        article = "—" if _blank(h.get("article")) else article_label(str(h["article"]))
+        rows.append(
+            f'<tr><th scope="row">{e(h["name"])}<small>{e(h.get("category") or "")}</small></th>'
+            f'<td class="num">{won(int(h["est_price"]))}</td>'
+            f'<td>{chip(h["method"], "ok" if h["method"] != "수의계약" else "warn")}</td>'
+            f'<td>{e(article)}</td><td class="mono small">{e(h.get("date") or h.get("month") or "")}</td>'
+            f'<td class="num">{h["score"]:.2f}</td></tr>')
+    return "".join(rows)
+
+
+def search_page(query: str) -> str:
+    q = re.sub(r"\s+", " ", query or "").strip()[:SEARCH_MAX_CHARS]
+    agent = get_agent()
+    idx = agent.contract_index
+    n_contracts = len(idx.records) if idx is not None else 0
+    n_laws = len(agent.retriever.documents)
+    period = (idx.meta.get("period") if idx is not None else "") or ""
+    examples = " ".join(f'<a class="chip" href="/search?q={quote(x)}">{e(x)}</a>' for x in SEARCH_EXAMPLES)
+    head = f"""
+<h1>유사계약 · 법령 검색</h1>
+<p class="lead">품명이나 법령 키워드를 넣으면 공개 계약과 근거 조문을 바로 보여 줍니다. 판정에는 반영되지 않는 참고 조회입니다.</p>
+<section class="card"><form class="searchform" method="get" action="/search" role="search">
+<label for="q" class="strong">품명 또는 키워드</label>
+<div class="inputrow"><input type="text" id="q" name="q" value="{e(q)}" maxlength="{SEARCH_MAX_CHARS}"
+ placeholder="예: 냉난방기, 감시카메라, 호환성 단독공급" autocomplete="off">
+<button class="btn primary" type="submit">검색</button></div>
+<p class="muted small">공개 계약 {n_contracts:,}건({e(period)}) · 법령·예규·해석·감사사례 {n_laws}건에서 찾습니다. 검색어는 저장하지 않습니다.</p>
+<p class="examples">{examples}</p></form></section>"""
+    if not q:
+        return page("검색", head, step=-1)
+
+    c = contract_results(q)
+    laws = law_results(q)
+    band = c.get("band") or {}
+    if band.get("available"):
+        band_html = (f'<div class="stats"><div><span class="muted small">가격대 중앙값</span><b>{won(band["med"])}</b></div>'
+                     f'<div><span class="muted small">하위 25% ~ 상위 25%</span><b>{won(band["q1"])} ~ {won(band["q3"])}</b></div>'
+                     f'<div><span class="muted small">표본</span><b>{band["samples"]}건</b></div></div>')
+    else:
+        band_html = '<p class="muted small">유사도가 충분한 표본이 5건 미만이라 가격대를 계산하지 않았습니다.</p>'
+    methods = " · ".join(f"{e(m)} {n}건" for m, n in c.get("methods", []))
+    method_html = (f'<p class="small">유사계약 {c["pool"]}건의 계약방법: {methods}</p>' if methods else "")
+    if c.get("hits"):
+        table = (f'<table class="grid"><thead><tr><th>계약명 (부대 식별자 비식별)</th><th>추정가격<small>부가세 제외</small></th>'
+                 f'<th>계약방법</th><th>수의계약 근거</th><th>체결일</th><th>유사도</th></tr></thead>'
+                 f'<tbody>{_contract_table(c["hits"])}</tbody></table>')
+    else:
+        table = '<p class="pad muted">비슷한 계약명을 찾지 못했습니다. 다른 표현으로 검색해 보십시오.</p>'
+
+    def law_item(d: dict[str, Any], lead: str = "") -> str:
+        url = _safe_url(d.get("source_url"))
+        tags = " ".join(chip(t, "muted") for t in d.get("tags", [])[:4])
+        link = (f'<a href="{e(url)}" target="_blank" rel="noopener noreferrer">원문 열기 ↗</a>' if url else "")
+        return (f'<li class="lawdoc"><div class="cardhead"><b>{e(d.get("title") or "")}</b>'
+                f'<span class="muted small">{e(d.get("status") or "")} · {e(d.get("source_date") or "일자 미상")} {link}</span></div>'
+                f'{lead}<p>{e(d.get("text") or "")}</p><div>{tags}</div></li>')
+
+    groups: dict[str, dict[str, Any]] = {}
+    for code, n in c.get("articles", []):
+        d = article_doc(code)
+        key = str(d.get("id")) if d is not None else f"raw:{code}"
+        g = groups.setdefault(key, {"doc": d, "n": 0, "labels": []})
+        g["n"] += n
+        g["labels"].append(article_label(code))
+    cited_items, seen = [], set()
+    for key, g in groups.items():
+        lead = (f'<p class="small strong">유사계약 {g["n"]}건이 근거로 적은 조문: '
+                f'{e(", ".join(g["labels"]))}</p>')
+        if g["doc"] is not None:
+            seen.add(g["doc"].get("id"))
+            cited_items.append(law_item(g["doc"], lead))
+        else:
+            cited_items.append(f'<li class="lawdoc">{lead}<p class="muted small">이 조문의 요약은 아직 탑재되지 않았습니다.</p></li>')
+    cited_html = (f'<h3 class="h4">이 품목의 유사계약이 인용한 근거</h3><ul class="laws">{"".join(cited_items)}</ul>'
+                  if cited_items else "")
+    laws = [d for d in laws if d.get("id") not in seen]
+    law_items = []
+    for d in laws:
+        law_items.append(law_item(d))
+    keyword_html = (f'<h3 class="h4">검색어와 관련된 법령 · 해석 · 감사사례</h3><ul class="laws">{"".join(law_items)}</ul>'
+                    if law_items else
+                    '<p class="muted small">검색어와 직접 겹치는 법령 문구는 없습니다. "호환성", "소액수의", "분할"처럼 제도 용어로 찾아보십시오.</p>')
+    law_html = cited_html + keyword_html
+
+    body = head + f"""
+<section class="card flush"><div class="pad"><div class="cardhead"><h2>유사계약 상위 {len(c.get("hits", []))}건</h2>
+{chip("공개 계약데이터 · 판정 미반영")}</div>{band_html}{method_html}</div>{table}</section>
+<section class="card"><div class="cardhead"><h2>관련 법령 · 해석 · 감사사례</h2>{chip("요약 · 원문은 링크")}</div>
+{law_html}</section>"""
+    meta = c.get("meta") or {}
+    foot = (f'계약 데이터: {e(meta.get("source", "공개 계약데이터"))} · 업체명·담당자·원문 계약명은 반입하지 않음'
+            f' · 법령 기준일 {e(str(rules_meta().get("current_as_of", "")))}')
+    return page(f"검색: {q}", body, step=-1, foot=foot)
 
 # --------------------------------------------------------------------------
 # 실행 기록
@@ -1078,7 +1258,8 @@ STATIC = {"/static/style.css": ("style.css", "text/css; charset=utf-8"),
 
 def handle(method: str, path: str, body: bytes = b"", content_type: str = "") -> Response:
     """HTTP와 무관한 요청 처리. 모든 응답에 noindex 헤더가 붙는다."""
-    path = path.split("?", 1)[0] or "/"
+    path, _, query_string = path.partition("?")
+    path = path or "/"
     try:
         if method in {"GET", "HEAD"}:
             if path == "/":
@@ -1092,6 +1273,9 @@ def handle(method: str, path: str, body: bytes = b"", content_type: str = "") ->
             if path in STATIC:
                 name, ctype = STATIC[path]
                 return _resp(200, (STATIC_DIR / name).read_bytes(), ctype)
+            if path == "/search":
+                q = (parse_qs(query_string).get("q") or [""])[0]
+                return _resp(200, search_page(q))
             if path == "/runs":
                 return _resp(200, runs_page())
             if path.startswith("/runs/"):
