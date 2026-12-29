@@ -1191,9 +1191,15 @@ def search_page(query: str) -> str:
                     '<p class="muted small">검색어와 직접 겹치는 법령 문구는 없습니다. "호환성", "소액수의", "분할"처럼 제도 용어로 찾아보십시오.</p>')
     law_html = cited_html + keyword_html
 
+    if c.get("hits"):
+        contract_html = (f'<section class="card flush"><div class="pad"><div class="cardhead"><h2>유사계약 상위 {len(c["hits"])}건</h2>'
+                         f'{chip("공개 계약데이터 · 판정 미반영")}</div>{band_html}{method_html}</div>{table}</section>')
+    else:
+        contract_html = ('<section class="card"><div class="cardhead"><h2>유사계약</h2>'
+                         f'{chip("공개 계약데이터 · 판정 미반영")}</div>'
+                         '<p class="muted">계약명이 비슷한 공개 계약이 없습니다. 품명으로 검색하면 유사계약과 가격대가 나옵니다.</p></section>')
     body = head + f"""
-<section class="card flush"><div class="pad"><div class="cardhead"><h2>유사계약 상위 {len(c.get("hits", []))}건</h2>
-{chip("공개 계약데이터 · 판정 미반영")}</div>{band_html}{method_html}</div>{table}</section>
+{contract_html}
 <section class="card"><div class="cardhead"><h2>관련 법령 · 해석 · 감사사례</h2>{chip("요약 · 원문은 링크")}</div>
 {law_html}</section>"""
     meta = c.get("meta") or {}

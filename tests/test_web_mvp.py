@@ -461,3 +461,10 @@ class SearchPageTest(unittest.TestCase):
     def test_header_links_search(self):
         _, body = self.get("/")
         self.assertIn('href="/search"', body)
+
+
+class SearchNoContractTest(unittest.TestCase):
+    def test_keyword_without_contracts_hides_empty_table(self):
+        body = web.handle("GET", "/search?q=%ED%98%B8%ED%99%98%EC%84%B1").body.decode("utf-8")
+        self.assertNotIn("상위 0건", body)
+        self.assertIn("계약명이 비슷한 공개 계약이 없습니다", body)
